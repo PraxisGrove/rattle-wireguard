@@ -1,0 +1,6 @@
+{
+  "name": "rattle_wireguard_formal",
+  "mounts": {
+    "std": "../.antt-std"
+  }
+}

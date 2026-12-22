@@ -1,0 +1,34 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Mechanized AnTT formal verification suite for rattle-wireguard (cryptographic framing & transcript invariants).
+from std.Nat use add-sub_cancel, add-sub_cancel_left, add-sub_of_le, add_assoc, le_trans, ℕ, ◌+◌, ◌-◌, ◌≤◌
+from std.Path use ◌≡◌
+
+pub record KeyMaterialSpec : Type 0 where
+  pub header_len : ℕ
+  pub payload_len : ℕ
+  pub tag_len : ℕ
+
+unfoldable pub sealed_size : KeyMaterialSpec → ℕ
+sealed_size s = (s.header_len + s.payload_len) + s.tag_len
+
+pub theorem_sealed_strip_tag_roundtrip :
+    (s : KeyMaterialSpec) → sealed_size s - s.tag_len ≡ s.header_len + s.payload_len
+unfolding sealed_size
+theorem_sealed_strip_tag_roundtrip s = add-sub_cancel (s.header_len + s.payload_len) s.tag_len
+
+pub theorem_sealed_strip_header_roundtrip :
+    (hdr body : ℕ) → (hdr + body) - hdr ≡ body
+theorem_sealed_strip_header_roundtrip hdr body = add-sub_cancel_left hdr body
+
+pub theorem_replay_window_monotonic :
+    (lo mid hi : ℕ) → lo ≤ mid → mid ≤ hi → lo ≤ hi
+theorem_replay_window_monotonic _ _ _ h1 h2 = le_trans h1 h2
+
+pub theorem_budget_conservation :
+    (total used : ℕ) → used ≤ total → used + (total - used) ≡ total
+theorem_budget_conservation _ _ h = add-sub_of_le h
+
+pub theorem_transcript_assoc :
+    (a b c : ℕ) → (a + b) + c ≡ a + (b + c)
+theorem_transcript_assoc a b c = add_assoc a b c

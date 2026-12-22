@@ -1,0 +1,681 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-wireguard`: Pure-Rattle WireGuard (`Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s`)
+//! handshake state machine, RFC 7693 BLAKE2s-256/128, TAI64N timestamp check,
+//! RFC 6479 2048-bit sliding anti-replay window, and encrypted transport framing.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use rattle_crypto::chacha20poly1305::{open as aead_open, seal as aead_seal};
+use rattle_crypto::subtle::ct_eq_16;
+use rattle_crypto::x25519::{x25519, x25519_public_key};
+use std::vec::Vec;
+
+pub const WG_TYPE_INITIATION: u8 = 1;
+pub const WG_TYPE_RESPONSE: u8 = 2;
+pub const WG_TYPE_COOKIE: u8 = 3;
+pub const WG_TYPE_TRANSPORT: u8 = 4;
+
+pub const INITIATION_LEN: usize = 148;
+pub const RESPONSE_LEN: usize = 92;
+pub const COOKIE_LEN: usize = 64;
+
+const CONSTRUCTION: &[u8] = b"Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s";
+const IDENTIFIER: &[u8] = b"WireGuard v1 zx2c4 Jason@zx2c4.com";
+const LABEL_MAC1: &[u8] = b"mac1----";
+const LABEL_COOKIE: &[u8] = b"cookie--";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WireGuardError {
+    InvalidLength,
+    InvalidMessageType,
+    Mac1Mismatch,
+    DecryptionFailed,
+    UnknownPeer,
+    ReplayDetected,
+    TimestampReplayed,
+    CounterExhausted,
+}
+
+// ---------------------------------------------------------------------------
+// 1. RFC 7693 BLAKE2s (keyed & unkeyed, 1..=32 bytes)
+// ---------------------------------------------------------------------------
+
+const BLAKE2S_IV: [u32; 8] = [
+    0x6A09_E667, 0xBB67_AE85, 0x3C6E_F372, 0xA54F_F53A,
+    0x510E_527F, 0x9B05_688C, 0x1F83_D9AB, 0x5BE0_CD19,
+];
+
+const SIGMA: [[usize; 16]; 10] = [
+    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+    [14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3],
+    [11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4],
+    [7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8],
+    [9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13],
+    [2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9],
+    [12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11],
+    [13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10],
+    [6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5],
+    [10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0],
+];
+
+#[inline]
+fn blake2s_g(v: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, x: u32, y: u32) {
+    v[a] = v[a].wrapping_add(v[b]).wrapping_add(x);
+    v[d] = (v[d] ^ v[a]).rotate_right(16);
+    v[c] = v[c].wrapping_add(v[d]);
+    v[b] = (v[b] ^ v[c]).rotate_right(12);
+    v[a] = v[a].wrapping_add(v[b]).wrapping_add(y);
+    v[d] = (v[d] ^ v[a]).rotate_right(8);
+    v[c] = v[c].wrapping_add(v[d]);
+    v[b] = (v[b] ^ v[c]).rotate_right(7);
+}
+
+fn blake2s_compress(h: &mut [u32; 8], block: &[u8; 64], t: u64, last: bool) {
+    let mut v = [0u32; 16];
+    let mut m = [0u32; 16];
+    let mut i = 0;
+    while i < 8 {
+        v[i] = h[i];
+        v[i + 8] = BLAKE2S_IV[i];
+        i += 1;
+    }
+    v[12] ^= (t & 0xFFFF_FFFF) as u32;
+    v[13] ^= (t >> 32) as u32;
+    if last {
+        v[14] = !v[14];
+    }
+    let mut i = 0;
+    while i < 16 {
+        let base = i * 4;
+        m[i] = u32::from_le_bytes([block[base], block[base + 1], block[base + 2], block[base + 3]]);
+        i += 1;
+    }
+    let mut r = 0;
+    while r < 10 {
+        let s = &SIGMA[r];
+        blake2s_g(&mut v, 0, 4, 8, 12, m[s[0]], m[s[1]]);
+        blake2s_g(&mut v, 1, 5, 9, 13, m[s[2]], m[s[3]]);
+        blake2s_g(&mut v, 2, 6, 10, 14, m[s[4]], m[s[5]]);
+        blake2s_g(&mut v, 3, 7, 11, 15, m[s[6]], m[s[7]]);
+        blake2s_g(&mut v, 0, 5, 10, 15, m[s[8]], m[s[9]]);
+        blake2s_g(&mut v, 1, 6, 11, 12, m[s[10]], m[s[11]]);
+        blake2s_g(&mut v, 2, 7, 8, 13, m[s[12]], m[s[13]]);
+        blake2s_g(&mut v, 3, 4, 9, 14, m[s[14]], m[s[15]]);
+        r += 1;
+    }
+    let mut i = 0;
+    while i < 8 {
+        h[i] ^= v[i] ^ v[i + 8];
+        i += 1;
+    }
+}
+
+pub fn blake2s(key: &[u8], data: &[u8], out_len: usize) -> Vec<u8> {
+    let mut h = BLAKE2S_IV;
+    h[0] ^= 0x0101_0000 ^ ((key.len() as u32) << 8) ^ (out_len as u32);
+
+    let mut input = Vec::with_capacity(if key.is_empty() { data.len() } else { 64 + data.len() });
+    if !key.is_empty() {
+        input.extend_from_slice(key);
+        input.resize(64, 0);
+    }
+    input.extend_from_slice(data);
+
+    let mut offset = 0usize;
+    let total = input.len();
+    if total == 0 {
+        let block = [0u8; 64];
+        blake2s_compress(&mut h, &block, 0, true);
+    } else {
+        while offset + 64 < total {
+            let mut block = [0u8; 64];
+            block.copy_from_slice(&input[offset..offset + 64]);
+            offset += 64;
+            blake2s_compress(&mut h, &block, offset as u64, false);
+        }
+        let mut last_block = [0u8; 64];
+        let rem = total - offset;
+        last_block[0..rem].copy_from_slice(&input[offset..total]);
+        blake2s_compress(&mut h, &last_block, total as u64, true);
+    }
+
+    let mut digest = [0u8; 32];
+    let mut i = 0;
+    while i < 8 {
+        digest[i * 4..i * 4 + 4].copy_from_slice(&h[i].to_le_bytes());
+        i += 1;
+    }
+    digest[0..out_len].to_vec()
+}
+
+pub fn blake2s_256(data: &[u8]) -> [u8; 32] {
+    let v = blake2s(&[], data, 32);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&v);
+    out
+}
+
+pub fn blake2s_128_mac(key: &[u8], data: &[u8]) -> [u8; 16] {
+    let v = blake2s(key, data, 16);
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&v);
+    out
+}
+
+fn hash2(a: &[u8], b: &[u8]) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(a.len() + b.len());
+    buf.extend_from_slice(a);
+    buf.extend_from_slice(b);
+    blake2s_256(&buf)
+}
+
+fn hmac_blake2s(key: &[u8], input: &[u8]) -> [u8; 32] {
+    let mut k_pad = [0u8; 64];
+    if key.len() > 64 {
+        let hk = blake2s_256(key);
+        k_pad[0..32].copy_from_slice(&hk);
+    } else {
+        k_pad[0..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0u8; 64];
+    let mut opad = [0u8; 64];
+    let mut i = 0;
+    while i < 64 {
+        ipad[i] = k_pad[i] ^ 0x36;
+        opad[i] = k_pad[i] ^ 0x5C;
+        i += 1;
+    }
+    let inner = hash2(&ipad, input);
+    hash2(&opad, &inner)
+}
+
+fn kdf1(key: &[u8; 32], input: &[u8]) -> [u8; 32] {
+    let t0 = hmac_blake2s(key, input);
+    hmac_blake2s(&t0, &[0x01])
+}
+
+fn kdf2(key: &[u8; 32], input: &[u8]) -> ([u8; 32], [u8; 32]) {
+    let t0 = hmac_blake2s(key, input);
+    let t1 = hmac_blake2s(&t0, &[0x01]);
+    let mut m2 = [0u8; 33];
+    m2[0..32].copy_from_slice(&t1);
+    m2[32] = 0x02;
+    let t2 = hmac_blake2s(&t0, &m2);
+    (t1, t2)
+}
+
+fn kdf3(key: &[u8; 32], input: &[u8]) -> ([u8; 32], [u8; 32], [u8; 32]) {
+    let t0 = hmac_blake2s(key, input);
+    let t1 = hmac_blake2s(&t0, &[0x01]);
+    let mut m2 = [0u8; 33];
+    m2[0..32].copy_from_slice(&t1);
+    m2[32] = 0x02;
+    let t2 = hmac_blake2s(&t0, &m2);
+    let mut m3 = [0u8; 33];
+    m3[0..32].copy_from_slice(&t2);
+    m3[32] = 0x03;
+    let t3 = hmac_blake2s(&t0, &m3);
+    (t1, t2, t3)
+}
+
+fn wg_nonce(counter: u64) -> [u8; 12] {
+    let mut n = [0u8; 12];
+    n[4..12].copy_from_slice(&counter.to_le_bytes());
+    n
+}
+
+fn wg_aead_seal(key: &[u8; 32], counter: u64, pt: &[u8], aad: &[u8]) -> Vec<u8> {
+    let (mut ct, tag) = aead_seal(key, &wg_nonce(counter), aad, pt);
+    ct.extend_from_slice(&tag);
+    ct
+}
+
+fn wg_aead_open(key: &[u8; 32], counter: u64, ct_and_tag: &[u8], aad: &[u8]) -> Result<Vec<u8>, WireGuardError> {
+    if ct_and_tag.len() < 16 {
+        return Err(WireGuardError::InvalidLength);
+    }
+    let split = ct_and_tag.len() - 16;
+    let mut tag = [0u8; 16];
+    tag.copy_from_slice(&ct_and_tag[split..]);
+    aead_open(key, &wg_nonce(counter), aad, &ct_and_tag[0..split], &tag)
+        .map_err(|_| WireGuardError::DecryptionFailed)
+}
+
+// ---------------------------------------------------------------------------
+// 2. TAI64N Timestamps & RFC 6479 2048-bit Anti-Replay Window
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Tai64n(pub [u8; 12]);
+
+impl Tai64n {
+    pub fn from_unix(secs: u64, nanos: u32) -> Tai64n {
+        let mut out = [0u8; 12];
+        let tai = secs.wrapping_add(4_611_686_018_427_387_914); // 2^62 + 10
+        out[0..8].copy_from_slice(&tai.to_be_bytes());
+        out[8..12].copy_from_slice(&nanos.to_be_bytes());
+        Tai64n(out)
+    }
+}
+
+/// RFC 6479 2048-bit sliding anti-replay window.
+#[derive(Clone, Debug)]
+pub struct ReplayWindow {
+    last: u64,
+    bitmap: [u64; 32],
+    initialized: bool,
+}
+
+impl Default for ReplayWindow {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ReplayWindow {
+    pub const WINDOW_SIZE: u64 = 2048;
+
+    pub const fn new() -> ReplayWindow {
+        ReplayWindow {
+            last: 0,
+            bitmap: [0u64; 32],
+            initialized: false,
+        }
+    }
+
+    pub fn check_and_accept(&mut self, seq: u64) -> bool {
+        if !self.initialized {
+            self.initialized = true;
+            self.last = seq;
+            self.bitmap[0] = 1;
+            return true;
+        }
+        if seq > self.last {
+            let diff = seq - self.last;
+            if diff >= Self::WINDOW_SIZE {
+                self.bitmap = [0u64; 32];
+            } else {
+                let word_shift = (diff / 64) as usize;
+                let bit_shift = (diff % 64) as u32;
+                let mut i = 31usize;
+                loop {
+                    let mut val = if i >= word_shift {
+                        self.bitmap[i - word_shift] << bit_shift
+                    } else {
+                        0
+                    };
+                    if bit_shift > 0 && i > word_shift {
+                        val |= self.bitmap[i - word_shift - 1] >> (64 - bit_shift);
+                    }
+                    self.bitmap[i] = val;
+                    if i == 0 {
+                        break;
+                    }
+                    i -= 1;
+                }
+            }
+            self.last = seq;
+            self.bitmap[0] |= 1;
+            true
+        } else {
+            let diff = self.last - seq;
+            if diff >= Self::WINDOW_SIZE {
+                return false;
+            }
+            let word = (diff / 64) as usize;
+            let bit = 1u64 << (diff % 64);
+            if (self.bitmap[word] & bit) != 0 {
+                return false;
+            }
+            self.bitmap[word] |= bit;
+            true
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Handshake State Machine & Transport Session
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct HandshakeInitiator {
+    local_static_priv: [u8; 32],
+    local_static_pub: [u8; 32],
+    pub remote_static_pub: [u8; 32],
+    preshared_key: [u8; 32],
+    ephemeral_priv: [u8; 32],
+    sender_index: u32,
+    chaining_key: [u8; 32],
+    hash: [u8; 32],
+}
+
+#[derive(Clone, Debug)]
+pub struct TransportSession {
+    pub local_index: u32,
+    pub remote_index: u32,
+    pub send_key: [u8; 32],
+    pub recv_key: [u8; 32],
+    pub send_counter: u64,
+    pub replay: ReplayWindow,
+}
+
+fn mac1_key(peer_static_pub: &[u8; 32]) -> [u8; 32] {
+    hash2(LABEL_MAC1, peer_static_pub)
+}
+
+pub fn cookie_key(peer_static_pub: &[u8; 32]) -> [u8; 32] {
+    hash2(LABEL_COOKIE, peer_static_pub)
+}
+
+impl HandshakeInitiator {
+    pub fn initiate(
+        local_static_priv: [u8; 32],
+        remote_static_pub: [u8; 32],
+        preshared_key: [u8; 32],
+        ephemeral_priv: [u8; 32],
+        sender_index: u32,
+        timestamp: Tai64n,
+    ) -> (HandshakeInitiator, [u8; INITIATION_LEN]) {
+        let local_static_pub = x25519_public_key(&local_static_priv);
+        let ephem_pub = x25519_public_key(&ephemeral_priv);
+
+        let mut ck = blake2s_256(CONSTRUCTION);
+        let mut h = hash2(&ck, IDENTIFIER);
+        h = hash2(&h, &remote_static_pub);
+
+        // e
+        ck = kdf1(&ck, &ephem_pub);
+        h = hash2(&h, &ephem_pub);
+
+        // es = DH(ephem_priv, remote_static_pub)
+        let es = x25519(&ephemeral_priv, &remote_static_pub);
+        let (next_ck, k1) = kdf2(&ck, &es);
+        ck = next_ck;
+        let enc_static = wg_aead_seal(&k1, 0, &local_static_pub, &h);
+        h = hash2(&h, &enc_static);
+
+        // ss = DH(local_static_priv, remote_static_pub)
+        let ss = x25519(&local_static_priv, &remote_static_pub);
+        let (next_ck, k2) = kdf2(&ck, &ss);
+        ck = next_ck;
+        let enc_ts = wg_aead_seal(&k2, 0, &timestamp.0, &h);
+        h = hash2(&h, &enc_ts);
+
+        let mut msg = [0u8; INITIATION_LEN];
+        msg[0] = WG_TYPE_INITIATION;
+        msg[4..8].copy_from_slice(&sender_index.to_le_bytes());
+        msg[8..40].copy_from_slice(&ephem_pub);
+        msg[40..88].copy_from_slice(&enc_static);
+        msg[88..116].copy_from_slice(&enc_ts);
+        let m1 = blake2s_128_mac(&mac1_key(&remote_static_pub), &msg[0..116]);
+        msg[116..132].copy_from_slice(&m1);
+
+        let state = HandshakeInitiator {
+            local_static_priv,
+            local_static_pub,
+            remote_static_pub,
+            preshared_key,
+            ephemeral_priv,
+            sender_index,
+            chaining_key: ck,
+            hash: h,
+        };
+        (state, msg)
+    }
+
+    pub fn consume_response(self, msg: &[u8]) -> Result<TransportSession, WireGuardError> {
+        if msg.len() != RESPONSE_LEN {
+            return Err(WireGuardError::InvalidLength);
+        }
+        if msg[0] != WG_TYPE_RESPONSE {
+            return Err(WireGuardError::InvalidMessageType);
+        }
+        let expected_m1 = blake2s_128_mac(&mac1_key(&self.local_static_pub), &msg[0..60]);
+        let mut got_m1 = [0u8; 16];
+        got_m1.copy_from_slice(&msg[60..76]);
+        if !ct_eq_16(&expected_m1, &got_m1) {
+            return Err(WireGuardError::Mac1Mismatch);
+        }
+        let remote_index = u32::from_le_bytes([msg[4], msg[5], msg[6], msg[7]]);
+        let receiver_index = u32::from_le_bytes([msg[8], msg[9], msg[10], msg[11]]);
+        if receiver_index != self.sender_index {
+            return Err(WireGuardError::UnknownPeer);
+        }
+
+        let mut re_pub = [0u8; 32];
+        re_pub.copy_from_slice(&msg[12..44]);
+        let mut ck = kdf1(&self.chaining_key, &re_pub);
+        let mut h = hash2(&self.hash, &re_pub);
+
+        let ee = x25519(&self.ephemeral_priv, &re_pub);
+        ck = kdf1(&ck, &ee);
+        let se = x25519(&self.local_static_priv, &re_pub);
+        ck = kdf1(&ck, &se);
+
+        let (next_ck, tau, k) = kdf3(&ck, &self.preshared_key);
+        ck = next_ck;
+        h = hash2(&h, &tau);
+
+        let _empty = wg_aead_open(&k, 0, &msg[44..60], &h)?;
+        let (send_key, recv_key) = kdf2(&ck, &[]);
+        Ok(TransportSession {
+            local_index: self.sender_index,
+            remote_index,
+            send_key,
+            recv_key,
+            send_counter: 0,
+            replay: ReplayWindow::new(),
+        })
+    }
+}
+
+pub fn respond_to_initiation(
+    local_static_priv: [u8; 32],
+    expected_peer_pub: [u8; 32],
+    preshared_key: [u8; 32],
+    ephemeral_priv: [u8; 32],
+    responder_index: u32,
+    last_timestamp: Option<Tai64n>,
+    msg: &[u8],
+) -> Result<(TransportSession, [u8; RESPONSE_LEN], Tai64n), WireGuardError> {
+    if msg.len() != INITIATION_LEN {
+        return Err(WireGuardError::InvalidLength);
+    }
+    if msg[0] != WG_TYPE_INITIATION {
+        return Err(WireGuardError::InvalidMessageType);
+    }
+    let local_static_pub = x25519_public_key(&local_static_priv);
+    let expected_m1 = blake2s_128_mac(&mac1_key(&local_static_pub), &msg[0..116]);
+    let mut got_m1 = [0u8; 16];
+    got_m1.copy_from_slice(&msg[116..132]);
+    if !ct_eq_16(&expected_m1, &got_m1) {
+        return Err(WireGuardError::Mac1Mismatch);
+    }
+
+    let peer_index = u32::from_le_bytes([msg[4], msg[5], msg[6], msg[7]]);
+    let mut ie_pub = [0u8; 32];
+    ie_pub.copy_from_slice(&msg[8..40]);
+
+    let mut ck = blake2s_256(CONSTRUCTION);
+    let mut h = hash2(&ck, IDENTIFIER);
+    h = hash2(&h, &local_static_pub);
+
+    ck = kdf1(&ck, &ie_pub);
+    h = hash2(&h, &ie_pub);
+
+    let es = x25519(&local_static_priv, &ie_pub);
+    let (next_ck, k1) = kdf2(&ck, &es);
+    ck = next_ck;
+    let peer_pub_vec = wg_aead_open(&k1, 0, &msg[40..88], &h)?;
+    if peer_pub_vec.as_slice() != expected_peer_pub.as_slice() {
+        return Err(WireGuardError::UnknownPeer);
+    }
+    h = hash2(&h, &msg[40..88]);
+
+    let ss = x25519(&local_static_priv, &expected_peer_pub);
+    let (next_ck, k2) = kdf2(&ck, &ss);
+    ck = next_ck;
+    let ts_vec = wg_aead_open(&k2, 0, &msg[88..116], &h)?;
+    if ts_vec.len() != 12 {
+        return Err(WireGuardError::InvalidLength);
+    }
+    let mut ts_arr = [0u8; 12];
+    ts_arr.copy_from_slice(&ts_vec);
+    let ts = Tai64n(ts_arr);
+    if let Some(prev) = last_timestamp {
+        if ts <= prev {
+            return Err(WireGuardError::TimestampReplayed);
+        }
+    }
+    h = hash2(&h, &msg[88..116]);
+
+    // Craft Type 2 Handshake Response
+    let re_pub = x25519_public_key(&ephemeral_priv);
+    ck = kdf1(&ck, &re_pub);
+    h = hash2(&h, &re_pub);
+
+    let ee = x25519(&ephemeral_priv, &ie_pub);
+    ck = kdf1(&ck, &ee);
+    let se = x25519(&ephemeral_priv, &expected_peer_pub);
+    ck = kdf1(&ck, &se);
+
+    let (next_ck, tau, k) = kdf3(&ck, &preshared_key);
+    ck = next_ck;
+    h = hash2(&h, &tau);
+
+    let enc_empty = wg_aead_seal(&k, 0, &[], &h);
+
+    let mut resp = [0u8; RESPONSE_LEN];
+    resp[0] = WG_TYPE_RESPONSE;
+    resp[4..8].copy_from_slice(&responder_index.to_le_bytes());
+    resp[8..12].copy_from_slice(&peer_index.to_le_bytes());
+    resp[12..44].copy_from_slice(&re_pub);
+    resp[44..60].copy_from_slice(&enc_empty);
+    let m1 = blake2s_128_mac(&mac1_key(&expected_peer_pub), &resp[0..60]);
+    resp[60..76].copy_from_slice(&m1);
+
+    // Responder's recv_key is initiator's send_key, and vice versa
+    let (recv_key, send_key) = kdf2(&ck, &[]);
+    let session = TransportSession {
+        local_index: responder_index,
+        remote_index: peer_index,
+        send_key,
+        recv_key,
+        send_counter: 0,
+        replay: ReplayWindow::new(),
+    };
+    Ok((session, resp, ts))
+}
+
+impl TransportSession {
+    pub fn encrypt_packet(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, WireGuardError> {
+        let ctr = self.send_counter;
+        if ctr == u64::MAX {
+            return Err(WireGuardError::CounterExhausted);
+        }
+        self.send_counter += 1;
+        let enc = wg_aead_seal(&self.send_key, ctr, plaintext, &[]);
+        let mut out = Vec::with_capacity(16 + enc.len());
+        out.extend_from_slice(&[WG_TYPE_TRANSPORT, 0, 0, 0]);
+        out.extend_from_slice(&self.remote_index.to_le_bytes());
+        out.extend_from_slice(&ctr.to_le_bytes());
+        out.extend_from_slice(&enc);
+        Ok(out)
+    }
+
+    pub fn decrypt_packet(&mut self, packet: &[u8]) -> Result<Vec<u8>, WireGuardError> {
+        if packet.len() < 32 {
+            return Err(WireGuardError::InvalidLength);
+        }
+        if packet[0] != WG_TYPE_TRANSPORT {
+            return Err(WireGuardError::InvalidMessageType);
+        }
+        let recv_idx = u32::from_le_bytes([packet[4], packet[5], packet[6], packet[7]]);
+        if recv_idx != self.local_index {
+            return Err(WireGuardError::UnknownPeer);
+        }
+        let ctr = u64::from_le_bytes([
+            packet[8], packet[9], packet[10], packet[11], packet[12], packet[13], packet[14],
+            packet[15],
+        ]);
+        let pt = wg_aead_open(&self.recv_key, ctr, &packet[16..], &[])?;
+        if !self.replay.check_and_accept(ctr) {
+            return Err(WireGuardError::ReplayDetected);
+        }
+        Ok(pt)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rfc7693_blake2s_256_abc_test_vector() {
+        let digest = blake2s_256(b"abc");
+        let hex: String = digest.iter().map(|b| format!("{:02x}", b)).collect();
+        assert_eq!(
+            hex,
+            "508c5e8c327c14e2e1a72ba34eeb452f37458b209ed63a294d999b4c86675982"
+        );
+    }
+
+    #[test]
+    fn wireguard_full_ikpsk2_handshake_transport_and_replay_rejection() {
+        let init_priv = [0x11u8; 32];
+        let resp_priv = [0x22u8; 32];
+        let init_pub = x25519_public_key(&init_priv);
+        let resp_pub = x25519_public_key(&resp_priv);
+        let psk = [0x77u8; 32];
+
+        let ts1 = Tai64n::from_unix(1_760_000_000, 123_456);
+        let (init_state, init_msg) = HandshakeInitiator::initiate(
+            init_priv,
+            resp_pub,
+            psk,
+            [0x33u8; 32],
+            0xAABB_CCDD,
+            ts1,
+        );
+
+        let (mut resp_sess, resp_msg, seen_ts) = respond_to_initiation(
+            resp_priv,
+            init_pub,
+            psk,
+            [0x44u8; 32],
+            0x1122_3344,
+            None,
+            &init_msg,
+        )
+        .unwrap();
+        assert_eq!(seen_ts, ts1);
+
+        // Replaying the same initiation with <= timestamp must fail
+        assert_eq!(
+            respond_to_initiation(
+                resp_priv,
+                init_pub,
+                psk,
+                [0x55u8; 32],
+                0x5566_7788,
+                Some(seen_ts),
+                &init_msg
+            )
+            .unwrap_err(),
+            WireGuardError::TimestampReplayed
+        );
+
+        let mut init_sess = init_state.consume_response(&resp_msg).unwrap();
+        assert_eq!(init_sess.send_key, resp_sess.recv_key);
+        assert_eq!(init_sess.recv_key, resp_sess.send_key);
+
+        let pkt = init_sess.encrypt_packet(b"encrypted wireguard tunnel payload").unwrap();
+        let pt = resp_sess.decrypt_packet(&pkt).unwrap();
+        assert_eq!(pt, b"encrypted wireguard tunnel payload");
+
+        // Replayed transport packet must be blocked by RFC 6479 sliding window
+        assert_eq!(resp_sess.decrypt_packet(&pkt), Err(WireGuardError::ReplayDetected));
+    }
+}

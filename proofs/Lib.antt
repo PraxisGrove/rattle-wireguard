@@ -1,0 +1,158 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use Bool, List, bit_or, cond, eqb, false, inl, inr,
+    length, ltb, refl, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌≡◌, ◌^◌, ◌||◌, ◌&&◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Auto use with_powers
+from Rattle.replay.types use ReplayWindow
+from Rattle.replay.specs use bit, decision, represents, shifted
+use Rattle.replay.crate.needs as needs
+from native.Bits use digit_laws, test_bit, test_bit_of_lt-two-pow, zero-test_bit
+from native.List use elements, get_elem?-eq-get_or, get_or, get_or-replicate,
+    get_or-set-ne, replicate, set
+from std.Path use ap, ◌∙◌
+
+pub ruleset default_tactic = (with_powers, get_elem?-eq-get_or)
+
+blank : (d : ℕ) → d < 2048 → bit (replicate 32 0) d ≡ false
+blank d small =
+    ap (λ x. test_bit x (d % 64)) (get_or-replicate 0 0 32 (omega only small)) ∙ zero-test_bit _
+
+pub impl-ReplayWindow-new-returns {𝓁} : needs.impl-ReplayWindow-new-returns-goal {𝓁}
+impl-ReplayWindow-new-returns _ =
+    (λ n h. grind_qf, λ _. (refl, refl, λ _. refl), λ h. grind_qf, λ n lo hi. blank _ (omega only))
+
+-- Setting a bit changes precisely the entry at that distance.
+mark : (b : List ℕ) (d k : ℕ) → length b ≡ 32 → d < 2048 →
+    bit (set b (d / 64) (bit_or (get_or b (d / 64) 0) (2 ^ (d % 64)))) k ≡
+    (eqb k d || bit b k)
+mark b d k size inside =
+    let cases : (k / 64 ≡ d / 64) ⊎ (¬ (k / 64 ≡ d / 64)) = omega in
+    elim cases [
+      inl same ↦ grind (elements, digit_laws)
+    | inr other ↦ grind (elements)
+    ]
+
+-- One destination word consists of a left shift and an optional carry.
+word_bits : (b : List ℕ) (i diff x y : ℕ) →
+    x ≡ cond (ltb i (diff / 64)) 0
+        (get_or b (i - diff / 64) 0 * 2 ^ (diff % 64) % 2 ^ 64) →
+    y ≡ cond (ltb 0 (diff % 64) && ltb (diff / 64) i)
+        (bit_or x (get_or b (i - diff / 64 - 1) 0 / 2 ^ (64 - diff % 64))) x →
+    (0 < diff % 64 → diff / 64 < i → get_or b (i - diff / 64 - 1) 0 < 2 ^ 64) →
+    (d : ℕ) → d / 64 ≡ i →
+    test_bit y (d % 64) ≡ cond (ltb d diff) false (bit b (d - diff))
+word_bits b i diff x y low high bound d index =
+    let split : (d % 64 < diff % 64) ⊎ (diff % 64 ≤ d % 64) = omega in
+    let top : (diff / 64 < i × 0 < diff % 64) ⊎ (i ≤ diff / 64 ⊎ diff % 64 ≡ 0) = omega in
+    rw (high, low)
+    elim top [
+      inl present ↦
+        elim split [
+          inl carry ↦ simp (digit_laws) grind_qf
+        | inr direct ↦
+            let above = test_bit_of_lt-two-pow 64 _ (64 - diff % 64 + d % 64)
+                          (bound present.1 present.0) (omega only direct) in
+            simp (digit_laws) grind_qf
+        ]
+    | inr missing ↦ simp (digit_laws) grind_qf
+    ]
+
+pub shift-loop-i-preserved {𝓁} : needs.shift-loop-i-preserved-goal {𝓁}
+shift-loop-i-preserved s =
+    let b = s.args.bitmap.old in
+    let loop = s.loop-i in
+    let i = s.i.result in
+    let diff = s.args.diff in
+    let first = s.if-i-word_shift in
+    let second = s.after-if-bit_shift-gt0 in
+    let source = loop.invariant.1 (i - diff / 64) (omega) in
+    let prev = loop.invariant.1 (i - diff / 64 - 1) (omega) in
+    let correct = word_bits b i diff first.val second.val
+          (elim first.branch [ inl present ↦ grind (get_elem?-eq-get_or) | inr missing ↦ grind_qf ])
+          (elim second.branch [
+             inl present ↦ grind (get_elem?-eq-get_or)
+           | inr missing ↦ elim missing.not-then-bit_shift-gt0.branch [ inl zero_case ↦ grind_qf | inr small_case ↦ grind_qf ]
+           ])
+          (λ positive above. elim second.branch [
+             inl present ↦ grind (get_elem?-eq-get_or)
+           | inr missing ↦ elim missing.not-then-bit_shift-gt0.branch [ inl zero_case ↦ omega | inr small_case ↦ omega ]
+           ]) in
+    (omega,
+     λ j lt. get_or-set-ne loop.bitmap i j second.val 0 (λ e. omega) ∙ loop.invariant.1 j (omega),
+     λ d lo hi.
+       let cases : (d / 64 ≡ i) ⊎ (loop.i * 64 ≤ d) = omega in
+       elim cases [
+         inl here ↦ grind (elements, correct d here)
+       | inr higher ↦ grind (elements, loop.invariant.2 d higher hi)
+       ])
+
+-- Every successful path advances the maximum (or leaves it alone),
+-- preserves every other live entry, and marks just n.
+accept : (w v : ReplayWindow) (n : ℕ) (seen : ℕ → Bool) →
+    represents w seen → seen n ≡ false → w.last < n + 2048 →
+    v.initialized ≡ true → w.last ≤ v.last → n ≤ v.last →
+    (v.last ≡ n ⊎ (v.last ≡ w.last × w.initialized ≡ true)) →
+    ((m : ℕ) → m ≤ v.last → v.last < m + 2048 →
+      bit v.bitmap (v.last - m) ≡ (eqb m n || seen m)) →
+    decision w n true v seen
+accept w v n seen rep fresh near init grows upper top bits =
+    ((λ _. (fresh, λ m h. omega only (rep.0 m h, near)), λ _. refl),
+     λ bad. grind_qf,
+     λ _. (λ m h. grind (rep.0 m), λ bad. grind_qf,
+           λ _. elim top [ inl new ↦ grind_qf | inr same ↦ grind (rep.2 same.1) ], bits))
+
+pub impl-ReplayWindow-check_and_accept-returns-then-not-initialized {𝓁} :
+    needs.impl-ReplayWindow-check_and_accept-returns-then-not-initialized-goal {𝓁}
+impl-ReplayWindow-check_and_accept-returns-then-not-initialized s seen rep =
+    let empty = rep.1 s.if-not-initialized.is in
+    accept s.args.self.old s.args.self.new s.args.seq seen rep (empty.2 _)
+      (omega) (grind_qf) (grind_qf) (grind_qf) (inl (grind_qf))
+      λ m lo hi.
+        let d = s.args.seq - m in
+        let clear = blank d (grind_qf) in
+        let added = mark (replicate 32 0) 0 d (grind (elements)) (omega only) in
+        grind (elements, digit_laws, empty.2 m)
+
+pub impl-ReplayWindow-check_and_accept-returns-then-bitmap-ne0 {𝓁} :
+    needs.impl-ReplayWindow-check_and_accept-returns-then-bitmap-ne0-goal {𝓁}
+impl-ReplayWindow-check_and_accept-returns-then-bitmap-ne0 s seen rep =
+    let found = rep.3 s.args.seq s.if-seq-last.is (omega) in
+    let old : seen s.args.seq ≡ true = grind (default_tactic, digit_laws) in
+    ((λ bad. grind_qf, λ fresh. grind_qf), λ _. s.end-self, λ bad. grind_qf)
+
+pub impl-ReplayWindow-check_and_accept-returns {𝓁} :
+    needs.impl-ReplayWindow-check_and_accept-returns-goal {𝓁}
+impl-ReplayWindow-check_and_accept-returns s seen rep =
+    let w = s.args.self.old in
+    let v = s.args.self.new in
+    let n = s.args.seq in
+    elim s.if-seq-last.branch [
+      inl ahead ↦
+        let b = ahead.if-diff-ge2048.self-bitmap in
+        let moved : shifted w.bitmap b (n - w.last) 0 =
+              elim ahead.if-diff-ge2048.branch [
+                inl reset ↦ λ d lo hi. grind (blank d hi)
+              | inr slide ↦ λ d lo hi. grind (slide.shift.ensures.value d lo hi)
+              ] in
+        accept w v n seen rep (grind (rep.0 n)) (omega) (grind_qf)
+          (grind_qf) (grind_qf) (inl (grind_qf))
+          λ m lo hi.
+            let marked = mark b 0 (n - m) (grind_qf) (omega only) in
+            let at_m = moved (n - m) (omega only) (grind_qf) in
+            let cases : (m ≤ w.last) ⊎ (w.last < m) = omega in
+            elim cases [
+              inl live ↦ grind (default_tactic, rep.3 m live (grind_qf))
+            | inr gap ↦ grind (default_tactic, rep.0 m)
+            ]
+    | inr late ↦
+        let found = rep.3 n late.if-seq-last.is (omega) in
+        let fresh : seen n ≡ false = grind (default_tactic, digit_laws) in
+        accept w v n seen rep fresh (omega) (grind_qf) (grind_qf) (grind_qf)
+          (inr (grind_qf, s.if-not-initialized.is))
+          λ m lo hi.
+            let marked = mark w.bitmap (w.last - n) (w.last - m) s.ranges.self-bitmap-length (omega) in
+            grind (default_tactic, rep.3 m (grind_qf) (grind_qf))
+    ]

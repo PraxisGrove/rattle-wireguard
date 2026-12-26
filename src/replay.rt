@@ -1,0 +1,111 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+/// RFC 6479 2048-bit sliding anti-replay window.
+#[derive(Clone, Debug)]
+pub struct ReplayWindow {
+    last: u64,
+    bitmap: [u64; 32],
+    initialized: bool,
+}
+
+impl Default for ReplayWindow {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ReplayWindow {
+    pub const WINDOW_SIZE: u64 = 2048;
+
+    #[total]
+    pub const fn new() -> ReplayWindow
+        ensures { specs.represents result (λ _. false) }
+    {
+        ReplayWindow {
+            last: 0,
+            bitmap: [0u64; 32],
+            initialized: false,
+        }
+    }
+
+    #[total]
+    pub fn check_and_accept(&mut self, seq: u64) -> bool
+        ensures { specs.step self.old seq result self.new }
+    {
+        if !self.initialized {
+            self.initialized = true;
+            self.last = seq;
+            self.bitmap[0] = 1;
+            return true;
+        }
+        if seq > self.last {
+            let diff = seq - self.last;
+            if diff >= Self::WINDOW_SIZE {
+                self.bitmap = [0u64; 32];
+            } else {
+                shift(&mut self.bitmap, diff);
+            }
+            self.last = seq;
+            self.bitmap[0] |= 1;
+            true
+        } else {
+            let diff = self.last - seq;
+            if diff >= Self::WINDOW_SIZE {
+                return false;
+            }
+            let word = (diff / 64) as usize;
+            let bit = 1u64 << (diff % 64);
+            if (self.bitmap[word] & bit) != 0 {
+                return false;
+            }
+            self.bitmap[word] |= bit;
+            true
+        }
+    }
+}
+
+#[total]
+fn shift(bitmap: &mut [u64; 32], diff: u64)
+    requires { diff < 2048 }
+    ensures { specs.shifted bitmap.old bitmap.new diff 0 }
+{
+    let word_shift = (diff / 64) as usize;
+    let bit_shift = (diff % 64) as u32;
+    let mut i = 32usize;
+    while i > 0 {
+        i -= 1;
+        let mut val = if i >= word_shift {
+            bitmap[i - word_shift] << bit_shift
+        } else {
+            0
+        };
+        if bit_shift > 0 && i > word_shift {
+            val |= bitmap[i - word_shift - 1] >> (64 - bit_shift);
+        }
+        bitmap[i] = val;
+    }
+}
+
+/// Commit only a successfully opened packet. Keep the original error on failure.
+#[total]
+pub fn receive<T, E>(
+    window: &mut ReplayWindow,
+    seq: u64,
+    opened: Result<T, E>,
+) -> Result<(T, bool), E>
+    ensures { (e : E) → opened ≡ Err e → result ≡ Err e × window.new ≡ window.old }
+    ensures {
+        (p : T) → opened ≡ Ok p →
+        elim result [
+          Err _ ↦ ⊥
+        | Ok pair ↦ pair.0 ≡ p × specs.step window.old seq pair.1 window.new
+        ]
+    }
+{
+    match opened {
+        Err(e) => Err(e),
+        Ok(pt) => Ok((pt, window.check_and_accept(seq))),
+    }
+}

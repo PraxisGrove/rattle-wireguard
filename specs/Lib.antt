@@ -1,0 +1,34 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use Bool, List, cond, eqb, false, ltb, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌≡◌, ◌||◌, ◌↔◌
+from Rattle.replay.types use ReplayWindow
+from native.Bits use test_bit
+from native.List use get_or, replicate
+
+abbrev pub bit : List ℕ → ℕ → Bool
+bit b d = test_bit (get_or b (d / 64) 0) (d % 64)
+
+abbrev pub shifted : List ℕ → List ℕ → ℕ → ℕ → Type 0
+shifted before after diff i =
+    (d : ℕ) → i * 64 ≤ d → d < 2048 →
+    bit after d ≡ cond (ltb d diff) false (bit before (d - diff))
+
+-- The set remembers even the numbers that have fallen out of the bitmap.
+abbrev pub represents : ReplayWindow → (ℕ → Bool) → Type 0
+represents w seen =
+    ((n : ℕ) → seen n ≡ true → n ≤ w.last) ×
+    (w.initialized ≡ false → w.last ≡ 0 × w.bitmap ≡ replicate 32 0 × ((n : ℕ) → seen n ≡ false)) ×
+    (w.initialized ≡ true → seen w.last ≡ true) ×
+    ((n : ℕ) → n ≤ w.last → w.last < n + 2048 → bit w.bitmap (w.last - n) ≡ seen n)
+
+abbrev pub decision : ReplayWindow → ℕ → Bool → ReplayWindow → (ℕ → Bool) → Type 0
+decision before n accepted after seen =
+    (accepted ≡ true ↔ (seen n ≡ false × ((m : ℕ) → seen m ≡ true → m < n + 2048))) ×
+    (accepted ≡ false → after ≡ before) ×
+    (accepted ≡ true → represents after (λ m. eqb m n || seen m))
+
+-- On every call, accept exactly a new number within 2047 of the highest
+-- seen number or ahead of it. Refusal leaves the entire window unchanged.
+abbrev pub step : ReplayWindow → ℕ → Bool → ReplayWindow → Type 0
+step before n accepted after =
+    (seen : ℕ → Bool) → represents before seen → decision before n accepted after seen

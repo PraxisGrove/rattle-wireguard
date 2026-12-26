@@ -260,80 +260,8 @@ impl Tai64n {
     }
 }
 
-/// RFC 6479 2048-bit sliding anti-replay window.
-#[derive(Clone, Debug)]
-pub struct ReplayWindow {
-    last: u64,
-    bitmap: [u64; 32],
-    initialized: bool,
-}
-
-impl Default for ReplayWindow {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl ReplayWindow {
-    pub const WINDOW_SIZE: u64 = 2048;
-
-    pub const fn new() -> ReplayWindow {
-        ReplayWindow {
-            last: 0,
-            bitmap: [0u64; 32],
-            initialized: false,
-        }
-    }
-
-    pub fn check_and_accept(&mut self, seq: u64) -> bool {
-        if !self.initialized {
-            self.initialized = true;
-            self.last = seq;
-            self.bitmap[0] = 1;
-            return true;
-        }
-        if seq > self.last {
-            let diff = seq - self.last;
-            if diff >= Self::WINDOW_SIZE {
-                self.bitmap = [0u64; 32];
-            } else {
-                let word_shift = (diff / 64) as usize;
-                let bit_shift = (diff % 64) as u32;
-                let mut i = 31usize;
-                loop {
-                    let mut val = if i >= word_shift {
-                        self.bitmap[i - word_shift] << bit_shift
-                    } else {
-                        0
-                    };
-                    if bit_shift > 0 && i > word_shift {
-                        val |= self.bitmap[i - word_shift - 1] >> (64 - bit_shift);
-                    }
-                    self.bitmap[i] = val;
-                    if i == 0 {
-                        break;
-                    }
-                    i -= 1;
-                }
-            }
-            self.last = seq;
-            self.bitmap[0] |= 1;
-            true
-        } else {
-            let diff = self.last - seq;
-            if diff >= Self::WINDOW_SIZE {
-                return false;
-            }
-            let word = (diff / 64) as usize;
-            let bit = 1u64 << (diff % 64);
-            if (self.bitmap[word] & bit) != 0 {
-                return false;
-            }
-            self.bitmap[word] |= bit;
-            true
-        }
-    }
-}
+mod replay;
+pub use replay::ReplayWindow;
 
 // ---------------------------------------------------------------------------
 // 3. Handshake State Machine & Transport Session
@@ -600,8 +528,9 @@ impl TransportSession {
             packet[8], packet[9], packet[10], packet[11], packet[12], packet[13], packet[14],
             packet[15],
         ]);
-        let pt = wg_aead_open(&self.recv_key, ctr, &packet[16..], &[])?;
-        if !self.replay.check_and_accept(ctr) {
+        let opened = wg_aead_open(&self.recv_key, ctr, &packet[16..], &[]);
+        let (pt, accepted) = replay::receive(&mut self.replay, ctr, opened)?;
+        if !accepted {
             return Err(WireGuardError::ReplayDetected);
         }
         Ok(pt)
@@ -620,6 +549,23 @@ mod tests {
             hex,
             "508c5e8c327c14e2e1a72ba34eeb452f37458b209ed63a294d999b4c86675982"
         );
+    }
+
+    #[test]
+    fn replay_window_edges() {
+        let mut window = ReplayWindow::new();
+        assert!(window.check_and_accept(0));
+        assert!(!window.check_and_accept(0));
+        assert!(window.check_and_accept(63));
+        assert!(window.check_and_accept(64));
+        assert!(!window.check_and_accept(0));
+        assert!(window.check_and_accept(2048));
+        assert!(window.check_and_accept(1));
+        assert!(!window.check_and_accept(63));
+        assert!(window.check_and_accept(u64::MAX));
+        assert!(window.check_and_accept(u64::MAX - 2047));
+        assert!(!window.check_and_accept(u64::MAX - 2048));
+        assert!(!window.check_and_accept(u64::MAX));
     }
 
     #[test]
@@ -672,8 +618,15 @@ mod tests {
         assert_eq!(init_sess.recv_key, resp_sess.send_key);
 
         let pkt = init_sess.encrypt_packet(b"encrypted wireguard tunnel payload").unwrap();
+        // A failed open must not consume this counter.
+        let mut damaged = pkt.clone();
+        damaged[16] ^= 1;
+        assert_eq!(resp_sess.decrypt_packet(&damaged), Err(WireGuardError::DecryptionFailed));
         let pt = resp_sess.decrypt_packet(&pkt).unwrap();
         assert_eq!(pt, b"encrypted wireguard tunnel payload");
+
+        let next = init_sess.encrypt_packet(b"next").unwrap();
+        assert_eq!(resp_sess.decrypt_packet(&next).unwrap(), b"next");
 
         // Replayed transport packet must be blocked by RFC 6479 sliding window
         assert_eq!(resp_sess.decrypt_packet(&pkt), Err(WireGuardError::ReplayDetected));

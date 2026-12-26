@@ -17,3 +17,11 @@ rattle_test(
     crate = ":rattle_wireguard",
     proved = False,
 )
+
+# Check the same module that decrypt_packet uses, independently of crypto.
+rattle_library(
+    name = "replay",
+    root = "src/replay.rt",
+    srcs = ["src/replay.rt"],
+    deps = ["@rattle//library/std"],
+)

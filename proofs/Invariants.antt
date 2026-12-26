@@ -1,0 +1,18 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use ℕ, ◌<◌, ◌≤◌, ◌≡◌
+from Rattle.replay.crate.given use shift-given
+from Rattle.replay.specs use shifted
+from native.List use get_or
+
+-- Reading downwards leaves all source words below i intact.
+abbrev pub shift {𝓁} : shift-given {𝓁, _}
+shift = record {
+  loop-i = λ s. s.i ≤ 32 ×
+    ((j : ℕ) → j < s.i → get_or s.bitmap.old j 0 ≡ get_or s.args.bitmap.old j 0) ×
+    shifted s.args.bitmap.old s.bitmap.old s.diff s.i;
+  loop-i-measure = λ s. s.i;
+}
